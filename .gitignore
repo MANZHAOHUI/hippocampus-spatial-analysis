@@ -1,0 +1,81 @@
+# R files
+.Rhistory
+.RData
+.Rproj.user
+*.Rproj
+
+# Data files (too large for git)
+data/
+00_raw_data/
+01_processed_data/
+*.rds
+*.h5
+*.h5ad
+*.loom
+*.mtx
+*.tar
+*.tar.gz
+
+# Results and outputs
+results/
+02_analysis_results/
+03_figures/
+04_tables/
+figures/
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.svg
+
+# Logs
+logs/
+*.log
+*.out
+*.err
+
+# HPC specific
+work/
+scratch/
+R_libs/
+.Renviron
+.Rprofile
+
+# Temporary files
+temp/
+tmp/
+*.tmp
+*.temp
+*~
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+env/
+venv/
+.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Compressed files
+*.zip
+*.gz
+*.bz2
+*.xz
+
+# SLURM temporary job scripts
+temp_job_*.sh
+hippocampus_job_*.sh
+
+# Sensitive information
+*.key
+*.pem
+config.yaml
+secrets.txt

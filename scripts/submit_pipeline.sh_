@@ -1,0 +1,632 @@
+#!/bin/bash
+
+# Configuration
+PROJECT_NAME="hippocampus_spatial"
+EMAIL="your.email@institution.edu"
+PARTITION="gpu"  # Change to your partition
+ACCOUNT=""  # Add if required: --account=your_account
+
+# Parse command line arguments
+SAMPLES=10
+CONCURRENT=2
+MEMORY="256GB"
+TIME="48:00:00"
+CPUS=32
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --samples) SAMPLES="$2"; shift; shift ;;
+        --concurrent) CONCURRENT="$2"; shift; shift ;;
+        --memory) MEMORY="$2"; shift; shift ;;
+        --time) TIME="$2"; shift; shift ;;
+        --cpus) CPUS="$2"; shift; shift ;;
+        --email) EMAIL="$2"; shift; shift ;;
+        --partition) PARTITION="$2"; shift; shift ;;
+        --help) 
+            echo "Usage: $0 [OPTIONS]"
+            echo "Options:"
+            echo "  --samples N      Number of samples to process (default: 10)"
+            echo "  --concurrent N   Max concurrent jobs (default: 2)"
+            echo "  --memory SIZE    Memory per job (default: 256GB)"
+            echo "  --time HH:MM:SS  Max runtime (default: 48:00:00)"
+            echo "  --cpus N         CPUs per job (default: 32)"
+            echo "  --email EMAIL    Email for notifications"
+            echo "  --partition NAME Cluster partition"
+            exit 0
+            ;;
+        *) echo "Unknown option: $1"; exit 1 ;;
+    esac
+done
+
+# Create job script with updated parameters
+cat << EOJS > hippocampus_job_${USER}.sh
+#!/bin/bash
+#SBATCH --job-name=${PROJECT_NAME}
+#SBATCH --partition=${PARTITION}
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=${CPUS}
+#SBATCH --mem=${MEMORY}
+#SBATCH --time=${TIME}
+#SBATCH --output=logs/${PROJECT_NAME}_%A_%a.out
+#SBATCH --error=logs/${PROJECT_NAME}_%A_%a.err
+#SBATCH --mail-type=BEGIN,END,FAIL
+#SBATCH --mail-user=${EMAIL}
+#SBATCH --array=1-${SAMPLES}%${CONCURRENT}
+${ACCOUNT:+#SBATCH --account=${ACCOUNT}}
+
+# Include the main pipeline code here
+$(cat slurm_hippocampus_pipeline.sh | grep -v '^#SBATCH')
+EOJS
+
+# Submit the job
+echo "Submitting HPC job with following parameters:"
+echo "  Samples: ${SAMPLES}"
+echo "  Concurrent: ${CONCURRENT}"
+echo "  Memory: ${MEMORY}"
+echo "  Time: ${TIME}"
+echo "  CPUs: ${CPUS}"
+echo "  Partition: ${PARTITION}"
+echo ""
+
+sbatch hippocampus_job_${USER}.sh
+EOF1
+chmod +x submit_pipeline.sh
+
+################################################################################
+# FILE 2: setup_environment.sh - One-time environment setup
+################################################################################
+cat << 'EOF2' > setup_environment.sh
+#!/bin/bash
+#SBATCH --job-name=setup_env
+#SBATCH --partition=short
+#SBATCH --time=04:00:00
+#SBATCH --mem=64GB
+#SBATCH --cpus-per-task=16
+#SBATCH --output=logs/setup_%j.out
+#SBATCH --error=logs/setup_%j.err
+
+echo "Setting up environment for Hippocampus Spatial Analysis"
+echo "========================================================"
+
+# Load modules
+module purge
+module load gcc/11.2.0
+module load R/4.3.0
+module load python/3.10
+module load hdf5/1.12.2
+
+# Create directories
+PROJECT_DIR="${HOME}/hippocampus_spatial_analysis"
+mkdir -p ${PROJECT_DIR}/{data,results,figures,logs,scripts,work,R_libs}
+
+# Set R library path
+export R_LIBS_USER="${PROJECT_DIR}/R_libs"
+
+# Install R packages
+echo "Installing R packages..."
+R --vanilla << 'REOF'
+.libPaths(c(Sys.getenv("R_LIBS_USER"), .libPaths()))
+
+# Function to install packages
+install_if_missing <- function(pkgs, bioc = FALSE) {
+    for (pkg in pkgs) {
+        if (!requireNamespace(pkg, quietly = TRUE)) {
+            cat(paste("Installing:", pkg, "\n"))
+            if (bioc) {
+                BiocManager::install(pkg, lib = Sys.getenv("R_LIBS_USER"), 
+                                    ask = FALSE, update = FALSE)
+            } else {
+                install.packages(pkg, repos = "https://cloud.r-project.org", 
+                               lib = Sys.getenv("R_LIBS_USER"))
+            }
+        } else {
+            cat(paste("Already installed:", pkg, "\n"))
+        }
+    }
+}
+
+# Install BiocManager
+if (!requireNamespace("BiocManager", quietly = TRUE))
+    install.packages("BiocManager", repos = "https://cloud.r-project.org")
+
+library(BiocManager)
+
+# CRAN packages
+cran_pkgs <- c("tidyverse", "Seurat", "SeuratObject", "Matrix", "data.table",
+              "ggplot2", "pheatmap", "RColorBrewer", "viridis", "patchwork",
+              "future", "future.apply", "NMF", "corrplot", "igraph")
+install_if_missing(cran_pkgs, bioc = FALSE)
+
+# Bioconductor packages
+bioc_pkgs <- c("SingleCellExperiment", "SpatialExperiment", "scater", "scran",
+              "DESeq2", "edgeR", "limma", "clusterProfiler", "org.Hs.eg.db")
+install_if_missing(bioc_pkgs, bioc = TRUE)
+
+# Check installations
+installed_pkgs <- installed.packages()[, "Package"]
+all_pkgs <- c(cran_pkgs, bioc_pkgs)
+missing <- setdiff(all_pkgs, installed_pkgs)
+
+if (length(missing) > 0) {
+    cat("WARNING: The following packages failed to install:\n")
+    print(missing)
+} else {
+    cat("All packages installed successfully!\n")
+}
+
+# Print session info
+sessionInfo()
+REOF
+
+echo "Environment setup complete!"
+echo "R library location: ${R_LIBS_USER}"
+EOF2
+chmod +x setup_environment.sh
+
+################################################################################
+# FILE 3: monitor_jobs.sh - Monitor running jobs
+################################################################################
+cat << 'EOF3' > monitor_jobs.sh
+#!/bin/bash
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m' # No Color
+
+# Function to format time
+format_time() {
+    local T=$1
+    local D=$((T/60/60/24))
+    local H=$((T/60/60%24))
+    local M=$((T/60%60))
+    local S=$((T%60))
+    
+    if [[ ${D} -gt 0 ]]; then
+        printf '%dd %02d:%02d:%02d' $D $H $M $S
+    else
+        printf '%02d:%02d:%02d' $H $M $S
+    fi
+}
+
+clear
+echo "=================================================================================="
+echo "                    HIPPOCAMPUS SPATIAL ANALYSIS JOB MONITOR"
+echo "=================================================================================="
+echo ""
+
+# Get user's jobs
+USER_JOBS=$(squeue -u $USER --format="%i|%P|%j|%t|%M|%D|%C|%m" --noheader)
+
+if [ -z "$USER_JOBS" ]; then
+    echo "No jobs currently running or pending."
+else
+    echo "Current Jobs:"
+    echo "------------------------------------------------------------------------------"
+    printf "%-12s %-12s %-20s %-10s %-12s %-8s %-8s %-10s\n" \
+           "JOB_ID" "PARTITION" "NAME" "STATE" "TIME" "NODES" "CPUS" "MEMORY"
+    echo "------------------------------------------------------------------------------"
+    
+    while IFS='|' read -r jobid partition name state time nodes cpus memory; do
+        # Color code by state
+        case $state in
+            R|RUNNING) color=$GREEN ;;
+            PD|PENDING) color=$YELLOW ;;
+            F|FAILED|CA|CANCELLED) color=$RED ;;
+            *) color=$NC ;;
+        esac
+        
+        printf "${color}%-12s %-12s %-20s %-10s %-12s %-8s %-8s %-10s${NC}\n" \
+               "$jobid" "$partition" "${name:0:20}" "$state" "$time" "$nodes" "$cpus" "$memory"
+    done <<< "$USER_JOBS"
+fi
+
+echo ""
+echo "------------------------------------------------------------------------------"
+echo ""
+
+# Show array job details if any
+ARRAY_JOBS=$(squeue -u $USER --format="%F" --noheader | sort -u)
+
+if [ ! -z "$ARRAY_JOBS" ]; then
+    echo "Array Job Details:"
+    echo "------------------------------------------------------------------------------"
+    
+    for job in $ARRAY_JOBS; do
+        # Get array job info
+        TOTAL=$(squeue -j $job --array --noheader | wc -l)
+        RUNNING=$(squeue -j $job --array --noheader -t R | wc -l)
+        PENDING=$(squeue -j $job --array --noheader -t PD | wc -l)
+        COMPLETED=$(sacct -j $job --format=State --noheader | grep -c "COMPLETED")
+        
+        echo "Job Array $job: Total=$TOTAL, Running=$RUNNING, Pending=$PENDING, Completed=$COMPLETED"
+    done
+    echo ""
+fi
+
+# Show recent completions
+echo "Recently Completed Jobs (last 24 hours):"
+echo "------------------------------------------------------------------------------"
+sacct -u $USER -S $(date -d '24 hours ago' '+%Y-%m-%d') \
+      --format="JobID%-20,JobName%-20,State%-12,Elapsed%-12,ExitCode" \
+      --noheader | head -10
+
+echo ""
+echo "------------------------------------------------------------------------------"
+echo "Refresh: watch -n 10 $0"
+echo "Cancel job: scancel <job_id>"
+echo "Cancel all: scancel -u $USER"
+echo "Job details: scontrol show job <job_id>"
+echo "=================================================================================="
+EOF3
+chmod +x monitor_jobs.sh
+
+################################################################################
+# FILE 4: check_results.sh - Check analysis results
+################################################################################
+cat << 'EOF4' > check_results.sh
+#!/bin/bash
+
+PROJECT_DIR="${HOME}/hippocampus_spatial_analysis"
+
+echo "=================================================================================="
+echo "                         ANALYSIS RESULTS SUMMARY"
+echo "=================================================================================="
+echo ""
+
+# Check for completed tasks
+echo "Completed Analysis Tasks:"
+echo "-------------------------"
+if [ -d "${PROJECT_DIR}/results" ]; then
+    for dir in ${PROJECT_DIR}/results/task_*; do
+        if [ -d "$dir" ]; then
+            task=$(basename $dir)
+            echo -n "  $task: "
+            
+            # Check for key output files
+            files=(
+                "seurat_processed.rds"
+                "spatial_processed.rds"
+                "spatial_deconvolved.rds"
+                "DE_results.csv"
+            )
+            
+            found=0
+            for file in "${files[@]}"; do
+                if [ -f "$dir/$file" ]; then
+                    ((found++))
+                fi
+            done
+            
+            if [ $found -eq ${#files[@]} ]; then
+                echo -e "\033[0;32m✓ Complete (${found}/${#files[@]} files)\033[0m"
+            else
+                echo -e "\033[1;33m⚠ Partial (${found}/${#files[@]} files)\033[0m"
+            fi
+        fi
+    done
+else
+    echo "  No results directory found"
+fi
+
+echo ""
+echo "Generated Figures:"
+echo "-----------------"
+if [ -d "${PROJECT_DIR}/figures" ]; then
+    total_figs=$(find ${PROJECT_DIR}/figures -name "*.pdf" -o -name "*.png" | wc -l)
+    echo "  Total figures: $total_figs"
+    
+    # List recent figures
+    echo "  Recent figures (last 5):"
+    find ${PROJECT_DIR}/figures -name "*.pdf" -o -name "*.png" | \
+        xargs ls -lt | head -5 | awk '{print "    - "$NF}'
+else
+    echo "  No figures directory found"
+fi
+
+echo ""
+echo "Log Files:"
+echo "---------"
+if [ -d "${PROJECT_DIR}/logs" ]; then
+    # Count log files
+    n_out=$(ls ${PROJECT_DIR}/logs/*.out 2>/dev/null | wc -l)
+    n_err=$(ls ${PROJECT_DIR}/logs/*.err 2>/dev/null | wc -l)
+    
+    echo "  Output logs: $n_out"
+    echo "  Error logs: $n_err"
+    
+    # Check for errors
+    echo "  Checking for errors..."
+    errors=$(grep -l "Error" ${PROJECT_DIR}/logs/*.err 2>/dev/null | wc -l)
+    if [ $errors -gt 0 ]; then
+        echo -e "  \033[0;31m⚠ Errors found in $errors log files\033[0m"
+        echo "  Recent errors:"
+        grep "Error" ${PROJECT_DIR}/logs/*.err 2>/dev/null | tail -3 | sed 's/^/    /'
+    else
+        echo -e "  \033[0;32m✓ No errors detected\033[0m"
+    fi
+fi
+
+echo ""
+echo "Disk Usage:"
+echo "----------"
+if [ -d "${PROJECT_DIR}" ]; then
+    du -sh ${PROJECT_DIR} | awk '{print "  Total: " $1}'
+    du -sh ${PROJECT_DIR}/* | sort -h | tail -5 | awk '{print "    " $2 ": " $1}'
+fi
+
+echo ""
+echo "=================================================================================="
+echo "To view specific results, use:"
+echo "  R: readRDS('${PROJECT_DIR}/results/task_1/seurat_processed.rds')"
+echo "  CSV: less ${PROJECT_DIR}/results/task_1/DE_results.csv"
+echo "  Logs: tail -f ${PROJECT_DIR}/logs/*.out"
+echo "=================================================================================="
+EOF4
+chmod +x check_results.sh
+
+################################################################################
+# FILE 5: cleanup_scratch.sh - Clean scratch space
+################################################################################
+cat << 'EOF5' > cleanup_scratch.sh
+#!/bin/bash
+
+SCRATCH_BASE="/scratch/${USER}"
+
+echo "Scratch Space Cleanup Utility"
+echo "=============================="
+echo ""
+
+# Check scratch usage
+echo "Current scratch usage:"
+if [ -d "$SCRATCH_BASE" ]; then
+    du -sh $SCRATCH_BASE
+    echo ""
+    echo "Contents:"
+    ls -lhd ${SCRATCH_BASE}/hippo_* 2>/dev/null || echo "  No hippocampus job directories found"
+else
+    echo "  No scratch directory found"
+fi
+
+echo ""
+read -p "Do you want to clean old hippocampus job directories? (y/n): " -n 1 -r
+echo ""
+
+if [[ $REPLY =~ ^[Yy]$ ]]; then
+    # Find directories older than 7 days
+    OLD_DIRS=$(find $SCRATCH_BASE -maxdepth 1 -name "hippo_*" -type d -mtime +7 2>/dev/null)
+    
+    if [ -z "$OLD_DIRS" ]; then
+        echo "No old directories found (>7 days)"
+    else
+        echo "Found old directories:"
+        echo "$OLD_DIRS"
+        echo ""
+        read -p "Delete these directories? (y/n): " -n 1 -r
+        echo ""
+        
+        if [[ $REPLY =~ ^[Yy]$ ]]; then
+            echo "$OLD_DIRS" | xargs rm -rf
+            echo "Directories deleted"
+        fi
+    fi
+fi
+
+echo ""
+echo "Final scratch usage:"
+du -sh $SCRATCH_BASE 2>/dev/null || echo "No scratch directory"
+EOF5
+chmod +x cleanup_scratch.sh
+
+################################################################################
+# FILE 6: test_pipeline.sh - Test with small dataset
+################################################################################
+cat << 'EOF6' > test_pipeline.sh
+#!/bin/bash
+#SBATCH --job-name=test_hippo
+#SBATCH --partition=short
+#SBATCH --time=01:00:00
+#SBATCH --mem=32GB
+#SBATCH --cpus-per-task=4
+#SBATCH --output=logs/test_%j.out
+#SBATCH --error=logs/test_%j.err
+
+echo "Running pipeline test with reduced dataset"
+echo "=========================================="
+
+# Load modules
+module purge
+module load R/4.3.0
+
+# Set paths
+PROJECT_DIR="${HOME}/hippocampus_spatial_analysis"
+export R_LIBS_USER="${PROJECT_DIR}/R_libs"
+
+# Run minimal test
+R --vanilla << 'RTEST'
+.libPaths(c(Sys.getenv("R_LIBS_USER"), .libPaths()))
+
+# Load essential packages
+library(Seurat)
+library(Matrix)
+
+cat("Creating small test dataset...\n")
+
+# Create minimal test data
+set.seed(123)
+n_genes <- 1000
+n_cells <- 500
+
+counts <- matrix(
+    rpois(n_genes * n_cells, lambda = 0.5),
+    nrow = n_genes,
+    ncol = n_cells
+)
+rownames(counts) <- paste0("Gene_", 1:n_genes)
+colnames(counts) <- paste0("Cell_", 1:n_cells)
+
+# Quick Seurat workflow
+obj <- CreateSeuratObject(counts = counts, min.cells = 3, min.features = 100)
+obj <- NormalizeData(obj, verbose = FALSE)
+obj <- FindVariableFeatures(obj, nfeatures = 500, verbose = FALSE)
+obj <- ScaleData(obj, verbose = FALSE)
+obj <- RunPCA(obj, npcs = 10, verbose = FALSE)
+obj <- FindNeighbors(obj, dims = 1:10, verbose = FALSE)
+obj <- FindClusters(obj, resolution = 0.5, verbose = FALSE)
+
+# Save test results
+saveRDS(obj, file.path(Sys.getenv("PROJECT_DIR"), "results", "test_output.rds"))
+
+cat("Test completed successfully!\n")
+cat("Cells:", ncol(obj), "\n")
+cat("Genes:", nrow(obj), "\n")
+cat("Clusters:", length(unique(obj$seurat_clusters)), "\n")
+RTEST
+
+echo "Test complete! Check results/test_output.rds"
+EOF6
+chmod +x test_pipeline.sh
+
+################################################################################
+# FILE 7: run_interactive.sh - Interactive session setup
+################################################################################
+cat << 'EOF7' > run_interactive.sh
+#!/bin/bash
+
+echo "Starting interactive session for Hippocampus Spatial Analysis"
+echo "============================================================="
+echo ""
+echo "Requesting resources..."
+
+# Start interactive session
+srun --partition=interactive \
+     --time=04:00:00 \
+     --mem=64GB \
+     --cpus-per-task=16 \
+     --pty bash -i << 'EOFI'
+
+# Setup environment
+echo "Loading modules..."
+module purge
+module load R/4.3.0
+module load python/3.10
+
+# Set paths
+export PROJECT_DIR="${HOME}/hippocampus_spatial_analysis"
+export R_LIBS_USER="${PROJECT_DIR}/R_libs"
+
+# Start R
+echo ""
+echo "Starting R with project libraries..."
+echo "Project directory: $PROJECT_DIR"
+echo "R library path: $R_LIBS_USER"
+echo ""
+
+R --no-save --no-restore << 'REOF'
+# Set library path
+.libPaths(c(Sys.getenv("R_LIBS_USER"), .libPaths()))
+
+# Load common packages
+suppressMessages({
+    library(Seurat)
+    library(tidyverse)
+    library(ggplot2)
+})
+
+# Set working directory
+setwd(Sys.getenv("PROJECT_DIR"))
+
+# Print welcome message
+cat("\n")
+cat("================================================================================\n")
+cat("           HIPPOCAMPUS SPATIAL ANALYSIS - INTERACTIVE R SESSION\n")
+cat("================================================================================\n")
+cat("\n")
+cat("Environment ready! Available libraries:\n")
+cat("  - Seurat, SingleCellExperiment, SpatialExperiment\n")
+cat("  - tidyverse, ggplot2, pheatmap\n")
+cat("  - DESeq2, limma, edgeR\n")
+cat("\n")
+cat("Quick commands:\n")
+cat("  list.files('results')        # View results\n")
+cat("  obj <- readRDS('results/..') # Load saved objects\n")
+cat("\n")
+cat("Working directory:", getwd(), "\n")
+cat("================================================================================\n")
+REOF
+
+EOFI
+EOF7
+chmod +x run_interactive.sh
+
+################################################################################
+# Main setup script
+################################################################################
+cat << 'MAIN' > setup_hpc_pipeline.sh
+#!/bin/bash
+
+echo "=================================================================================="
+echo "                  HPC PIPELINE SETUP FOR HIPPOCAMPUS SPATIAL ANALYSIS"
+echo "=================================================================================="
+echo ""
+
+# Create project structure
+PROJECT_DIR="${HOME}/hippocampus_spatial_analysis"
+echo "Creating project directory: $PROJECT_DIR"
+mkdir -p ${PROJECT_DIR}/{data,results,figures,logs,scripts,work,R_libs}
+
+# Copy scripts
+echo "Installing helper scripts..."
+cp submit_pipeline.sh ${PROJECT_DIR}/scripts/
+cp setup_environment.sh ${PROJECT_DIR}/scripts/
+cp monitor_jobs.sh ${PROJECT_DIR}/scripts/
+cp check_results.sh ${PROJECT_DIR}/scripts/
+cp cleanup_scratch.sh ${PROJECT_DIR}/scripts/
+cp test_pipeline.sh ${PROJECT_DIR}/scripts/
+cp run_interactive.sh ${PROJECT_DIR}/scripts/
+
+echo ""
+echo "Setup complete! Available commands:"
+echo "--------------------------------"
+echo ""
+echo "1. First-time setup (install R packages):"
+echo "   cd ${PROJECT_DIR}/scripts"
+echo "   sbatch setup_environment.sh"
+echo ""
+echo "2. Test pipeline with small data:"
+echo "   sbatch test_pipeline.sh"
+echo ""
+echo "3. Submit main analysis:"
+echo "   ./submit_pipeline.sh --samples 10 --concurrent 2"
+echo ""
+echo "4. Monitor jobs:"
+echo "   ./monitor_jobs.sh"
+echo "   # OR"
+echo "   watch -n 10 ./monitor_jobs.sh"
+echo ""
+echo "5. Check results:"
+echo "   ./check_results.sh"
+echo ""
+echo "6. Interactive session:"
+echo "   ./run_interactive.sh"
+echo ""
+echo "7. Clean scratch space:"
+echo "   ./cleanup_scratch.sh"
+echo ""
+echo "=================================================================================="
+echo ""
+echo "NEXT STEPS:"
+echo "1. Edit submit_pipeline.sh to set your email and cluster parameters"
+echo "2. Run setup_environment.sh to install R packages"
+echo "3. Place your data in ${PROJECT_DIR}/data/"
+echo "4. Submit the pipeline with appropriate parameters"
+echo ""
+echo "For help with any script, run: <script_name> --help"
+echo "=================================================================================="
+MAIN
+chmod +x setup_hpc_pipeline.sh
+
+echo "All helper scripts created successfully!"
+echo "Run './setup_hpc_pipeline.sh' to set up the complete pipeline"
